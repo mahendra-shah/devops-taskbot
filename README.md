@@ -73,6 +73,8 @@ Create a repository (e.g., `devops-tasks`) for issue tracking and generate a **P
 
 ### 5. Build and run
 
+> **Deploying to a server automatically?** Pushing to `main` can test and deploy the bot for you (with automatic rollback) — see [docs/cicd-setup.md](docs/cicd-setup.md). The manual steps below still work.
+
 ```bash
 npm run build
 npm start

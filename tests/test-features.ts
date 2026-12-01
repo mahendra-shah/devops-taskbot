@@ -6,6 +6,9 @@ import { generateKeyPairSync } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { classifyGithubActor, setBotIdentityForTests, describeBotIdentity, initBotIdentity, getBotIdentity } from '../src/botIdentity.js';
+import { resolveClosure, describeIssueForAgent, parseBy, parseVia } from '../src/issueInfo.js';
+import { resolvePeriod, buildActivityReport, reportAccessError } from '../src/activity.js';
 import nodemailer from 'nodemailer';
 import { config } from '../src/config.js';
 import { DevOpsBot, type AgentRunner } from '../src/bot.js';
@@ -1071,6 +1074,142 @@ async function testGithubIdentity() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// P. The Slack bot IS the GitHub bot — and it says on whose behalf it acted
+// ═══════════════════════════════════════════════════════════════════════════
+async function testBotIdentityAndRemarks() {
+  const saved = { ...getBotIdentity() };
+  setBotIdentityForTests({ githubLogin: 'navg-taskbot[bot]', slackUserId: 'UBOT00001' });
+  try {
+    banner('P1. One identity: Slack bot = GitHub "navg-taskbot[bot]"');
+    assert(classifyGithubActor('navg-taskbot[bot]').kind === 'self' && classifyGithubActor('NAVG-Taskbot[BOT]').kind === 'self', 'the GitHub App account is recognised as ME (case-insensitive)');
+    const mate = classifyGithubActor('dev-a');
+    assert(mate.kind === 'teammate' && (mate as any).slackId === A, 'a teammate\'s GitHub login maps to their Slack ID');
+    assert(classifyGithubActor('dependabot[bot]').kind === 'bot', 'a DIFFERENT bot is not mistaken for me');
+    assert(classifyGithubActor('some-outsider').kind === 'person' && classifyGithubActor(undefined).kind === 'unknown', 'outsiders and "unknown" are kept apart');
+    assert(describeBotIdentity().includes('Slack <@UBOT00001> = GitHub "navg-taskbot[bot]"'), 'start-up log states the mapping');
+
+    banner('P2. Closing with ✅: the remark says the bot did it, for whom, how, and links the Slack thread');
+    const h = setup();
+    const t = await h.slack.sendMessage({ ...REQ, text: '@bot please add a Grafana panel for disk usage' });
+    await h.slack.react(t, 'white_check_mark', B);
+    const closing = (await h.mock.getIssueByNumber(1))!.comments!.map(c => c.body).find(b => b.includes('Closed by the DevOps Taskbot'))!;
+    assert(Boolean(closing) && closing.startsWith(AUDIT_MARKER), 'a "Closed by the DevOps Taskbot" remark is posted on the issue');
+    assert(closing.includes('`navg-taskbot[bot]`, the Slack bot') , 'it names the bot\'s GitHub account AND says it is the Slack bot');
+    assert(closing.includes('**on behalf of** **dev-b** ([@dev-b](https://github.com/dev-b))'), '"on behalf of" the person, with their GitHub profile linked');
+    assert(closing.includes('✅ reaction in Slack'), 'says HOW: a ✅ reaction in Slack');
+    assert(closing.includes('https://slack.com/app_redirect?channel=') && closing.includes(`message_ts=${t}`), 'links straight to the Slack thread');
+
+    banner('P4. "Who closed it, and on whose behalf?" — answered from GitHub + the audit trail');
+    const closure = resolveClosure((await h.github.getIssueByNumber(1))!)!;
+    assert(closure.byThisBot && closure.closedBy === 'this bot (navg-taskbot[bot])', 'closed_by = navg-taskbot[bot] → "this bot" (it knows it was itself)');
+    assert(closure.onBehalfOf === 'dev-b' && (closure.via ?? '').includes('emoji reaction'), '…on behalf of dev-b, via the ✅ reaction (found in the audit log)');
+
+    await h.slack.sendMessage({ ...REQ, text: '@bot please resize the staging volume' });
+    h.mock.closeDirectly(2, 'dev-a');
+    const direct = resolveClosure((await h.github.getIssueByNumber(2))!)!;
+    assert(!direct.byThisBot && direct.closedBy === 'dev-a, directly on GitHub', 'closed by a teammate on github.com → "directly on GitHub", NOT the bot');
+
+    await h.slack.sendMessage({ ...REQ, text: '@bot please clean the unused load balancers' });
+    h.mock.closeDirectly(3, 'dependabot[bot]');
+    const other = resolveClosure((await h.github.getIssueByNumber(3))!)!;
+    assert(!other.byThisBot && other.closedBy.includes('a different bot'), 'a different bot closing it is not claimed as mine');
+
+    // The old personal-token era: GitHub says "dev-c" closed it, but the bot's own log says the bot did, moments earlier.
+    const t5 = await h.slack.sendMessage({ ...REQ, text: '@bot please rotate the staging db password' });
+    await h.slack.react(t5, 'white_check_mark', B);
+    h.mock.closeDirectly(4, 'dev-c');
+    const legacy = resolveClosure((await h.github.getIssueByNumber(4))!)!;
+    assert(legacy.byThisBot && legacy.onBehalfOf === 'dev-b' && (legacy.note ?? '').includes('personal token') === false && (legacy.note ?? '').includes('dev-c'), 'old issues: GitHub shows a person (their token was used) but the audit log proves the bot did it, for dev-b');
+    assert(parseBy('done; via emoji reaction :x:; by Komal') === 'Komal' && parseVia('done; via emoji reaction :x:; by Komal') === 'emoji reaction :x:', 'audit detail parsing');
+
+    banner('P5. What the AI sees when asked about an issue');
+    const view = describeIssueForAgent((await h.github.getIssueByNumber(1))!) as any;
+    assert(view.createdBy.by.includes('this bot') && view.createdBy.onBehalfOfRequester === 'Ananya (Backend)', 'createdBy: "this bot", on behalf of the requester (Ananya)');
+    assert(view.closure.byThisBot && view.closure.onBehalfOf === 'dev-b', 'closure: this bot, on behalf of dev-b');
+    assert(view.history.some((e: any) => e.what === 'issue.created') && view.history.some((e: any) => e.what === 'issue.status' && e.by === 'dev-b'), 'history lists who did what (created, then status → by dev-b)');
+
+    banner('P3. Closing by typing to the bot: the person\'s own words are quoted');
+    const h3 = setup();
+    const t3 = await h3.slack.sendMessage({ ...REQ, text: '@bot please add a Grafana panel for disk usage' });
+    await h3.slack.sendMessage({ userId: B, userName: 'dev-b', text: '@bot update this task status from in progress to done — certificate renewed and verified', threadTs: t3 });
+    const msgClosing = (await h3.mock.getIssueByNumber(1))!.comments!.map(c => c.body).find(b => b.includes('Closed by the DevOps Taskbot'))!;
+    assert(Boolean(msgClosing) && msgClosing.includes('a message to @bot in Slack'), 'says it was a message to @bot');
+    assert(msgClosing.includes('**Their message:** “update this task status from in progress to done — certificate renewed and verified”'), 'quotes what the person said, so the reason is on the issue');
+
+    banner('P6. Start-up works without a GitHub App too');
+    // pin to "no App" so this never depends on a developer's .env (and never touches the network)
+    const savedApp = { ...config.github.app };
+    config.github.app = { appId: 0, installationId: 0, privateKeyPath: '', privateKey: '' };
+    setBotIdentityForTests({ githubLogin: null, slackUserId: null });
+    await initBotIdentity('UBOT00002');
+    config.github.app = savedApp;
+    assert(getBotIdentity().slackUserId === 'UBOT00002' && getBotIdentity().githubLogin === null && describeBotIdentity().includes('no GitHub App login known'), 'on a personal token: Slack ID is recorded, no GitHub login is invented');
+  } finally {
+    setBotIdentityForTests(saved);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Q. Team activity reports ("how many did the bot close this week, and for whom?")
+// ═══════════════════════════════════════════════════════════════════════════
+async function testActivityReports() {
+  banner('Q1. Periods — weeks start Monday, in IST');
+  const NOW = at(2026, 12, 2, 10); // Wednesday 2 Dec 2026, 10:00 IST
+  const tw = resolvePeriod('this_week', { nowMs: NOW });
+  assert(tw.startMs === at(2026, 11, 30, 0) && tw.endMs === NOW + 1 && tw.label.includes('30 Nov'), 'this week = Monday 00:00 → now (inclusive)');
+  const lw = resolvePeriod('last_week', { nowMs: NOW });
+  assert(lw.startMs === at(2026, 11, 23, 0) && lw.endMs === at(2026, 11, 30, 0), 'last week = the previous Monday → this Monday');
+  assert(resolvePeriod('today', { nowMs: NOW }).startMs === at(2026, 12, 2, 0), 'today starts at local midnight');
+  const yd = resolvePeriod('yesterday', { nowMs: NOW });
+  assert(yd.startMs === at(2026, 12, 1, 0) && yd.endMs === at(2026, 12, 2, 0), 'yesterday = the whole previous day');
+  assert(resolvePeriod('this_month', { nowMs: NOW }).startMs === at(2026, 12, 1, 0), 'this month starts on the 1st');
+  assert(resolvePeriod('this_week', { nowMs: at(2026, 12, 6, 10) }).startMs === at(2026, 11, 30, 0), 'on a Sunday, "this week" still started on Monday');
+  const custom = resolvePeriod('custom', { from: '2026-11-01', to: '2026-11-15', nowMs: NOW });
+  assert(custom.startMs === at(2026, 11, 1, 0) && custom.endMs === at(2026, 11, 16, 0), 'custom range includes the whole "to" day');
+  let err = '';
+  try { resolvePeriod('custom', { from: 'last tuesday', nowMs: NOW }); } catch (e) { err = (e as Error).message; }
+  assert(err.includes('YYYY-MM-DD'), 'a bad custom date gives a clear error');
+
+  banner('Q2. Numbers come from GitHub + the audit log, not from the AI');
+  const h = setup();
+  const names: Record<string, string> = { [REQ.userId]: 'Ananya', UKARAN001: 'Karan', [A]: 'dev-a', [B]: 'dev-b', [C]: 'dev-c' };
+  const resolveName = async (id: string) => names[id] ?? id;
+  const t1 = await h.slack.sendMessage({ ...REQ, text: '@bot please add a Grafana panel for disk usage' });
+  await h.slack.sendMessage({ userId: 'UKARAN001', userName: 'Karan (QA)', text: '@bot please reset the QA database' });
+  const t3 = await h.slack.sendMessage({ ...REQ, text: '@bot please rotate the staging db password' });
+  await h.slack.sendMessage({ ...REQ, text: '@bot please renew the wildcard certificate' }); // stays open
+  await h.slack.react(t1, 'white_check_mark', B); // the bot closes it for dev-b
+  h.mock.closeDirectly(2, 'dev-a'); // dev-a closes it directly on github.com
+  await h.slack.sendMessage({ userId: C, userName: 'dev-c', text: '@bot update this task status from in progress to done', threadTs: t3 }); // the bot closes it for dev-c
+
+  const r = await buildActivityReport(h.github, resolvePeriod('all_time'), { resolveName });
+  assert(r.totals.created === 4 && r.totals.closed === 3 && r.totals.stillOpen === 1, 'totals: 4 created, 3 closed, 1 still open');
+  assert(r.totals.closedThroughBot === 2 && r.totals.closedDirectlyOnGitHub === 1 && r.totals.closedByUnknown === 0, '2 closed THROUGH THE BOT, 1 closed directly on GitHub');
+  assert(r.closedThroughBotOnBehalfOf['dev-b'] === 1 && r.closedThroughBotOnBehalfOf['dev-c'] === 1, 'bot closures are broken down by who asked: dev-b 1, dev-c 1');
+  assert(r.closedDirectlyBy['dev-a'] === 1, 'direct closures by who did them: dev-a 1');
+  assert(r.requestsBy['Ananya'] === 3 && r.requestsBy['Karan'] === 1, 'requests by requester: Ananya 3, Karan 1');
+  assert(r.closedIssues.length === 3 && r.closedIssues.some(i => i.number === 1 && i.closedBy === 'the bot' && i.onBehalfOf === 'dev-b'), 'each closed issue is listed with who closed it and for whom');
+  assert(r.totals.averageTimeToClose !== null && r.howToPresent.includes('not a ranking'), 'average time to close is included; the AI is told to present it as team activity');
+
+  const forB = await buildActivityReport(h.github, resolvePeriod('all_time'), { person: 'dev-b', resolveName });
+  assert(forB.person?.closedThroughBotForThem === 1 && forB.person?.closedDirectlyByThem === 0, 'per person: dev-b had 1 closed through the bot, 0 directly');
+  const forA = await buildActivityReport(h.github, resolvePeriod('all_time'), { person: 'dev-a', resolveName });
+  assert(forA.person?.closedDirectlyByThem === 1, 'per person: dev-a closed 1 directly on GitHub');
+
+  const yesterday = await buildActivityReport(h.github, resolvePeriod('yesterday'), { resolveName });
+  assert(yesterday.totals.created === 0 && yesterday.totals.closed === 0, 'a period with nothing in it reports zeros (today\'s work is not counted for yesterday)');
+
+  banner('Q3. DevOps team only');
+  assert(reportAccessError(A) === null, 'a DevOps teammate may ask for reports');
+  assert((reportAccessError(REQ.userId) ?? '').includes('for the DevOps team') && (reportAccessError(REQ.userId) ?? '').includes('status'), 'anyone else gets a polite no — and is told they can still ask about task status');
+
+  banner('Q4. Weekly email shows bot vs direct');
+  const weekly = await buildWeeklyReport(h.github, async id => names[id] ?? id);
+  assert(weekly.text.includes('Closed through the bot: 2') && weekly.text.includes('Closed directly on GitHub: 1'), 'text: "Closed through the bot: 2 · directly on GitHub: 1"');
+  assert(weekly.html.includes('Closed through the bot: <b>2</b>'), 'HTML has the same line');
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 
 async function main() {
   testAvailabilityParsing();
@@ -1089,6 +1228,8 @@ async function main() {
   await testThreadRequester();
   await testSla();
   await testGithubIdentity();
+  await testBotIdentityAndRemarks();
+  await testActivityReports();
   console.log(`\n🎉 ALL ${passed} FEATURE CHECKS PASSED!\n`);
   process.exit(0);
 }

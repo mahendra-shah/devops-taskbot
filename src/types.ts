@@ -22,6 +22,8 @@ export interface GitHubIssue {
   createdAt: string;
   updatedAt: string;
   closedAt?: string;
+  /** GitHub login of whoever opened it (the bot's own login when the bot created it). */
+  author?: string;
   /** GitHub login of whoever closed it (when GitHub reports it). */
   closedBy?: string;
   comments?: GitHubComment[];

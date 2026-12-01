@@ -70,6 +70,8 @@ Any reaction from a teammate also **stops the no-reply timer and P0 escalation**
 - *"make this urgent"* / *"set priority to low"* / *"make this P0"* / *"bump to high effort"* — **team only** (Urgent = P0, High = P1, Medium = P2, Low = P3)
 - *"note on this issue: restarted nginx, monitoring"* — adds a GitHub comment
 - *"who's busiest right now?"* / *"what's on Ravi's plate?"*
+- *"who closed #15, and on whose behalf?"* — it knows `navg-taskbot[bot]` on GitHub is itself, so it answers from the audit trail ("I closed it, for Komal, with a ✅ reaction") or says it was closed directly on GitHub by a person
+- *"how many issues did the bot close this week, and for whom?"* / *"what did Komal do last month?"* / *"how many urgent ones in November?"* — **team activity report** (DevOps team only): created / closed, closed **through the bot** (and on whose behalf) vs **directly on GitHub**, per assignee / requester / priority, average time to close, P0 escalations. Periods: today, yesterday, this week (default), last week, this month, last 30 days, all time, or any dates. Every number is computed from GitHub + the audit log — the AI only phrases it.
 - *"reassign this to priya-gh"* — refuses if that person is out of office, and says so plainly if the name isn't a known teammate
 
 ### Fast commands
@@ -141,7 +143,7 @@ When something is P0 — created that way, or raised later with *"make this P0"*
 | **Needs attention** list in the daily digest — stuck, ETA-missed and blocked issues | With the daily digest |
 | **Repeat-request note** — same kind of request **3×** in 30 days → one channel message suggesting automation or a runbook | When the 3rd lands |
 | **Requester update** for issues closed directly on GitHub | Checked every 2 min |
-| **Weekly report by email** — completed / opened / still open, work per person + average resolution time, top requesters, repeat topics, P0s and escalations | Fridays 18:00 (needs SMTP set up; **email only, never Slack**) |
+| **Weekly report by email** — completed / opened / still open, work per person + average resolution time, closed through the bot vs directly on GitHub, top requesters, repeat topics, P0s and escalations | Fridays 18:00 (needs SMTP set up; **email only, never Slack**) |
 | **Project board sync** — keeps the GitHub Projects card's Status and Priority in step with the labels | After every bot change (optional: `GITHUB_PROJECT_NUMBER`) |
 
 ---
@@ -177,6 +179,7 @@ The bot no longer nags just because an issue is old. It reminds people when an i
 ## 6. Transparency and safety
 
 - **Audit trail.** Every create, status change, priority/effort change, reassignment and escalation is written to a SQLite log *and* as a 🤖 comment on the GitHub issue: who asked, via what (message / reaction), and why.
+- **One identity.** The Slack bot and its GitHub App account (`navg-taskbot[bot]`) are the same bot, and it knows that. Every status change it makes leaves a remark on the issue — *"Closed by the DevOps Taskbot (`navg-taskbot[bot]`, the Slack bot) **on behalf of** Komal (@komalahire)"* — with how (✅ reaction / a message to @bot), a link to the Slack thread, and the person's own words when they typed one.
 - **Bot vs. human.** Run as an **organisation GitHub App** (see [github-app-setup.md](github-app-setup.md)), bot actions appear as `<app>[bot]` and anything a person does directly on GitHub stays under their own name. Until the App is set up, the bot uses a teammate's token, so its actions appear under that person's name. They're marked: `bot-created` label, a "Created by the DevOps Taskbot at the request of …" footer, 🤖 audit comments (who asked, via what, why), and "Posted by the DevOps Taskbot on behalf of …" on notes it writes. **Anything without a marker was done by a person on GitHub.**
 - **Survives restarts.** Timers, thread↔issue links and escalation watches are stored in `data/devops-tracker.db`.
 - **Fails safe.** If Slack profiles can't be read, everyone counts as available. If the project board can't be read or written, the bot falls back to labels and Slack carries on.

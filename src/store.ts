@@ -264,6 +264,11 @@ export function insertAudit(entry: {
     .run(entry.ts ?? Date.now(), entry.action, entry.actor ?? null, entry.issueNumber ?? null, entry.detail ?? null);
 }
 
+export function listAuditForIssue(issueNumber: number): AuditRow[] {
+  const rows = getDb().prepare('SELECT * FROM audit_log WHERE issue_number = ? ORDER BY ts, id').all(issueNumber) as any[];
+  return rows.map(r => ({ id: r.id, ts: r.ts, action: r.action, actor: r.actor, issueNumber: r.issue_number, detail: r.detail }));
+}
+
 export function listAuditSince(sinceMs: number, action?: string): AuditRow[] {
   const rows = (
     action

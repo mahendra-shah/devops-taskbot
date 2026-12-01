@@ -1,0 +1,101 @@
+name: Deploy
+
+# Every push to main: run the tests, then ship to the EC2 server over SSH.
+# Can also be started by hand: Actions → Deploy → Run workflow.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two deployments at once, and never cancel one that is half-way through.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    name: Tests
+    uses: ./.github/workflows/ci.yml
+
+  deploy:
+    name: Deploy to EC2
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Secrets live in the "production" environment (Settings → Environments), which can also require an approval.
+    environment: production
+    env:
+      APP_DIR: ${{ vars.EC2_APP_DIR || 'devops-taskbot' }}   # relative to the SSH user's home
+      SSH_PORT: ${{ secrets.EC2_PORT || '22' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Set up SSH
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          for name in EC2_HOST EC2_USER EC2_SSH_KEY; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing secret $name — see docs/cicd-setup.md"
+              exit 1
+            fi
+          done
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$SSH_PORT" -H "$EC2_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          echo "REMOTE=${EC2_USER}@${EC2_HOST}" >> "$GITHUB_ENV"
+          echo "SSH_OPTS=-i $HOME/.ssh/deploy_key -p $SSH_PORT -o StrictHostKeyChecking=yes -o ServerAliveInterval=15" >> "$GITHUB_ENV"
+
+      - name: Keep the running build for rollback
+        run: |
+          ssh $SSH_OPTS "$REMOTE" "mkdir -p '$APP_DIR' && cd '$APP_DIR' && rm -rf dist.prev && if [ -d dist ]; then cp -a dist dist.prev; fi"
+
+      - name: Copy the new version to the server
+        # .env, secrets/ and data/ exist only on the server: they are excluded, so never overwritten or deleted.
+        run: |
+          rsync -az --delete \
+            --exclude '.git/' --exclude '.github/' --exclude 'node_modules/' --exclude 'dist-tests/' --exclude 'dist.prev/' \
+            --exclude '.env' --exclude 'secrets/' --exclude 'data/' --exclude '*.pem' \
+            -e "ssh $SSH_OPTS" ./ "$REMOTE:$APP_DIR/"
+
+      - name: Install, restart and health-check
+        env:
+          NODE_APP_VERSION: ${{ vars.EC2_NODE_APP_VERSION }}
+          NODE_PM2_VERSION: ${{ vars.EC2_NODE_PM2_VERSION }}
+          PM2_NAME: ${{ vars.EC2_PM2_NAME }}
+        run: |
+          ssh $SSH_OPTS "$REMOTE" \
+            "cd '$APP_DIR' && env NODE_APP_VERSION='$NODE_APP_VERSION' NODE_PM2_VERSION='$NODE_PM2_VERSION' PM2_NAME='$PM2_NAME' bash scripts/deploy-remote.sh deploy"
+
+      - name: Roll back to the previous build
+        if: failure() && env.REMOTE != ''
+        continue-on-error: true
+        env:
+          NODE_APP_VERSION: ${{ vars.EC2_NODE_APP_VERSION }}
+          NODE_PM2_VERSION: ${{ vars.EC2_NODE_PM2_VERSION }}
+          PM2_NAME: ${{ vars.EC2_PM2_NAME }}
+        run: |
+          echo "::warning::Deploy failed — restoring the previous build"
+          ssh $SSH_OPTS "$REMOTE" \
+            "cd '$APP_DIR' && env NODE_APP_VERSION='$NODE_APP_VERSION' NODE_PM2_VERSION='$NODE_PM2_VERSION' PM2_NAME='$PM2_NAME' bash scripts/deploy-remote.sh rollback"
+
+      - name: Summary
+        if: success()
+        run: echo "### Deployed ${GITHUB_SHA::7} to the EC2 server ✅" >> "$GITHUB_STEP_SUMMARY"

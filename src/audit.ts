@@ -10,6 +10,8 @@ import {
   type Priority,
 } from './types.js';
 import { overlayIssue, type BoardSync } from './projectBoard.js';
+import { config } from './config.js';
+import { getBotIdentity } from './botIdentity.js';
 
 /**
  * Audit trail + board sync, as a decorator around the GitHub provider.
@@ -35,6 +37,8 @@ export interface AuditContext {
   requesterName?: string;
   /** Estimated hours chosen when creating an issue (goes to the board's Estimate field). */
   estimateHours?: number;
+  /** What the person typed to the bot (shown on the issue when it changes status because of it). */
+  requestText?: string;
 }
 
 const als = new AsyncLocalStorage<AuditContext>();
@@ -93,6 +97,41 @@ function who(ctx?: AuditContext): string {
   if (!ctx?.actorId && !ctx?.actorName) return 'the bot (automatic)';
   const name = ctx.actorName || ctx.actorId;
   return ctx.actorId && ctx.actorName ? `${name} (Slack \`${ctx.actorId}\`)` : String(name);
+}
+
+/** `; by Komal` — appended to audit details so the history can say who, without a Slack lookup. */
+const byTail = (ctx?: AuditContext): string => (ctx?.actorName || ctx?.actorId ? `; by ${ctx.actorName || ctx.actorId}` : '');
+
+const REACTION_EMOJI: Record<string, string> = {
+  eyes: '👀',
+  white_check_mark: '✅',
+  heavy_check_mark: '✅',
+  no_entry: '🚫',
+  no_entry_sign: '🚫',
+  zzz: '💤',
+};
+
+/** "emoji reaction :white_check_mark:" → "✅ reaction in Slack" */
+function humanVia(via?: string): string {
+  if (!via) return 'automatically';
+  const m = /^emoji reaction :([a-z0-9_+-]+):$/i.exec(via);
+  if (m) return `${REACTION_EMOJI[m[1]] ?? `:${m[1]}:`} reaction in Slack`;
+  if (/message to @bot/i.test(via)) return 'a message to @bot in Slack';
+  if (/tagging a devops teammate/i.test(via)) return 'a Slack message tagging a teammate';
+  return via;
+}
+
+/** "**Komal** ([@komalahire](https://github.com/komalahire))" — the person behind a bot action, linked on GitHub. */
+function actorLinked(ctx?: AuditContext): string {
+  const name = ctx?.actorName || ctx?.actorId;
+  if (!name) return 'nobody (automatic)';
+  const member = ctx?.actorId ? config.team.find(m => m.slackId === ctx.actorId) : undefined;
+  return member ? `**${name}** ([@${member.githubUsername}](https://github.com/${member.githubUsername}))` : `**${name}**`;
+}
+
+function slackThreadLink(issueNumber: number): string | null {
+  const link = store.getIssueLink(issueNumber);
+  return link ? `https://slack.com/app_redirect?channel=${link.channelId}&message_ts=${link.threadTs}` : null;
 }
 
 function timestamp(): string {
@@ -205,7 +244,7 @@ export class AuditedGitHubProvider implements GitHubProvider {
 
     logAudit('issue.created', {
       issueNumber: issue.number,
-      detail: `assigned to ${assigneeGithubUsername}; ${PRIORITY_NAMES[task.priority]}/${task.estimate}; via ${ctx?.via ?? 'bot'}`,
+      detail: `assigned to ${assigneeGithubUsername}; ${PRIORITY_NAMES[task.priority]}/${task.estimate}; requested by ${requesterLabel(ctx)}; via ${ctx?.via ?? 'bot'}${byTail(ctx)}`,
     });
     const requesterIsActor = !ctx?.requesterId || ctx.requesterId === ctx.actorId;
     const lines = [
@@ -240,11 +279,8 @@ export class AuditedGitHubProvider implements GitHubProvider {
     const updated = await this.inner.updateIssueStatus(issueNumber, status);
     if (!updated) return null;
     const ctx = als.getStore();
-    logAudit('issue.status', { issueNumber, detail: `${status}; via ${ctx?.via ?? 'bot'}` });
-    await postAuditComment(this.inner, issueNumber, [
-      `**Action:** status → **${STATUS_LABEL[status]}**`,
-      `**By:** ${who(ctx)}${ctx?.via ? ` — ${ctx.via}` : ''}`,
-    ]);
+    logAudit('issue.status', { issueNumber, detail: `${status}; via ${ctx?.via ?? 'bot'}${byTail(ctx)}` });
+    await postAuditComment(this.inner, issueNumber, this.statusRemark(issueNumber, status, ctx));
 
     const board = this.board;
     if (!board) return updated;
@@ -257,13 +293,41 @@ export class AuditedGitHubProvider implements GitHubProvider {
     return updated;
   }
 
+  /**
+   * The remark left on the issue when the bot changes its status. It says, in plain words, that the BOT did it,
+   * for WHOM, HOW (✅ reaction / a message), links the Slack thread, and quotes what the person said.
+   */
+  private statusRemark(issueNumber: number, status: IssueStatus, ctx?: AuditContext): string[] {
+    const bot = getBotIdentity();
+    const botLogin = bot.githubLogin ? `\`${bot.githubLogin}\`, the Slack bot` : 'the Slack bot';
+    const verb: Record<IssueStatus, string> = {
+      open: 'Moved back to Todo',
+      'in-progress': 'Moved to In Progress',
+      done: 'Closed',
+      blocked: 'Marked as blocked',
+    };
+    const person = ctx?.actorName || ctx?.actorId;
+    const lines = [
+      person
+        ? `**${verb[status]} by the ${bot.name}** (${botLogin}) **on behalf of** ${actorLinked(ctx)}`
+        : `**${verb[status]} by the ${bot.name}** (${botLogin}) automatically`,
+      `**How:** ${humanVia(ctx?.via)}`,
+    ];
+    const thread = slackThreadLink(issueNumber);
+    if (thread) lines.push(`**Slack thread:** [open in Slack](${thread})`);
+    if (ctx?.requestText && /message/i.test(ctx.via ?? '')) {
+      lines.push(`**Their message:** “${ctx.requestText.replace(/\s+/g, ' ').slice(0, 300)}”`);
+    }
+    return lines;
+  }
+
   async reassignIssue(issueNumber: number, newAssignee: string): Promise<GitHubIssue | null> {
     const before = await this.inner.getIssueByNumber(issueNumber);
     const updated = await this.inner.reassignIssue(issueNumber, newAssignee);
     if (!updated) return null;
     const ctx = als.getStore();
     const prev = before?.assignees.join(', ') || 'unassigned';
-    logAudit('issue.reassigned', { issueNumber, detail: `${prev} → ${newAssignee}; via ${ctx?.via ?? 'bot'}` });
+    logAudit('issue.reassigned', { issueNumber, detail: `${prev} → ${newAssignee}; via ${ctx?.via ?? 'bot'}${byTail(ctx)}` });
     await postAuditComment(this.inner, issueNumber, [
       `**Action:** reassigned **${prev}** → **${newAssignee}**`,
       `**By:** ${who(ctx)}${ctx?.via ? ` — ${ctx.via}` : ''}`,
@@ -284,7 +348,7 @@ export class AuditedGitHubProvider implements GitHubProvider {
     if (meta.priority) lines.push(`**Priority:** ${beforePriority ? PRIORITY_NAMES[beforePriority] : 'none'} → **${PRIORITY_NAMES[meta.priority]}**`);
     const beforeEffort = before?.labels.find(l => l.startsWith('effort:'))?.replace('effort:', '') ?? 'none';
     if (meta.estimate) lines.push(`**Effort:** ${beforeEffort} → **${meta.estimate}**`);
-    logAudit('issue.meta', { issueNumber, detail: `${lines.join('; ').replace(/\*/g, '')}; via ${ctx?.via ?? 'bot'}` });
+    logAudit('issue.meta', { issueNumber, detail: `${lines.join('; ').replace(/\*/g, '')}; via ${ctx?.via ?? 'bot'}${byTail(ctx)}` });
     await postAuditComment(this.inner, issueNumber, [...lines, `**By:** ${who(ctx)}${ctx?.via ? ` — ${ctx.via}` : ''}`]);
 
     const board = this.board;

@@ -16,6 +16,7 @@ import { startSlaChecker } from './sla.js';
 import { AuditedGitHubProvider } from './audit.js';
 import { liveProjectBoard } from './projectBoard.js';
 import { describeGithubIdentity } from './githubAuth.js';
+import { describeBotIdentity, initBotIdentity } from './botIdentity.js';
 import { checkLlmProviders } from './llm.js';
 import { availabilityService, describeAvailability, profileFromSlackUser } from './availability.js';
 import { ackThread, startEscalationChecker } from './escalation.js';
@@ -170,6 +171,10 @@ export async function startSlackBot(): Promise<void> {
   } catch (err) {
     console.warn('⚠️ Could not fetch bot user ID:', err);
   }
+
+  // Tie the Slack bot to its GitHub App account, so "closed by navg-taskbot[bot]" is recognised as "I did that".
+  await initBotIdentity(BOT_USER_ID);
+  console.log(describeBotIdentity());
 
   // EVENT: app_mention (when @bot is tagged, in root channel or inside any thread)
   app.event('app_mention', async ({ event, client }: any) => {

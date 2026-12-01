@@ -81,6 +81,7 @@ export class MockGitHubProvider implements GitHubProvider {
       body: `${task.body}\n\n---\n📎 **Slack thread:** channel=${slackChannelId} ts=${slackMessageTs}`,
       url: `https://github.com/${config.github.owner || 'org'}/${config.github.repo || 'devops-tasks'}/issues/${num}`,
       state: 'open',
+      author: 'navg-taskbot[bot]',
       labels: ['devops', 'bot-created', ...(this.boardMode ? [] : [task.priority]), `effort:${task.estimate}`],
       assignees: [assigneeGithubUsername],
       createdAt: now,
@@ -102,6 +103,7 @@ export class MockGitHubProvider implements GitHubProvider {
     if (status === 'done') {
       issue.state = 'closed';
       issue.closedAt = new Date().toISOString();
+      issue.closedBy = 'navg-taskbot[bot]'; // closed through the bot's GitHub account
     } else {
       issue.state = 'open';
       issue.closedAt = undefined;

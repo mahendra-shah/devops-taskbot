@@ -4,6 +4,7 @@ process.env.STATE_DB_PATH = ':memory:';
 import { config } from '../src/config.js';
 import { createOctokit, describeGithubIdentity, githubAuthMode } from '../src/githubAuth.js';
 import { liveProjectBoard } from '../src/projectBoard.js';
+import { fetchBotGithubLogin } from '../src/botIdentity.js';
 
 /**
  * Read-only: shows which GitHub identity the bot uses and whether it has what it needs. Writes nothing.
@@ -25,6 +26,8 @@ async function main() {
     const asApp = { headers: { authorization: `bearer ${jwt.token}` } };
     const app: any = (await octokit.request('GET /app', asApp)).data;
     ok(`App: "${app.name}" (slug ${app.slug}) — bot actions will appear as "${app.slug}[bot]"`);
+    const login = await fetchBotGithubLogin();
+    login === `${app.slug}[bot]` ? ok(`Identity mapping: the Slack bot is GitHub "${login}" — "closed by ${login}" means the bot did it`) : bad('could not work out the bot\'s GitHub login');
 
     const inst: any = (await octokit.request('GET /app/installations/{installation_id}', { installation_id: config.github.app.installationId, ...asApp })).data;
     ok(`Installed on ${inst.account?.login} (${inst.repository_selection === 'all' ? 'all repositories' : 'selected repositories'})`);
