@@ -26,6 +26,7 @@ function mapOctokitIssue(issue: any): GitHubIssue {
     updatedAt: issue.updated_at,
     closedAt: issue.closed_at || undefined,
     closedBy: issue.closed_by?.login || undefined,
+    author: issue.user?.login || undefined,
   };
 }
 
@@ -40,7 +41,7 @@ export async function createIssue(
   slackChannelId: string
 ): Promise<GitHubIssue> {
   const labels = buildLabels(task);
-  const slackLink = `https://slack.com/app_redirect?channel=${slackChannelId}&message_ts=${slackMessageTs.replace('.', '')}`;
+  const slackLink = `https://slack.com/app_redirect?channel=${slackChannelId}&message_ts=${slackMessageTs}`;
   const bodyWithSource = `${task.body}\n\n---\n📎 **Slack thread:** [View original message](${slackLink})`;
 
   const { data } = await octokit.rest.issues.create({

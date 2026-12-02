@@ -57,6 +57,8 @@ export const config = {
 
   github: {
     token: process.env.GITHUB_TOKEN || '',
+    /** Normally auto-detected from the GitHub App. Set only to override, e.g. "navg-taskbot[bot]". */
+    botLogin: process.env.GITHUB_BOT_LOGIN || '',
     /**
      * Optional: act as an organisation-owned GitHub App instead of a person (bot actions then appear as "<app>[bot]").
      * Needs the App ID, the installation ID, and the private key (a .pem file path, or the PEM text with \n escapes).

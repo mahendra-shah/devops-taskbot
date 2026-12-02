@@ -14,6 +14,9 @@ import { LlmUnavailableError, unknownMemberMessage, type ProviderFailure } from 
 import { pickRequester, resolveRequester, slackToPlain, threadParticipants } from './utils/helpers.js';
 import type { Availability } from './availability.js';
 import { etaEndOfDayMs, setIssueEta } from './sla.js';
+import { getBotIdentity } from './botIdentity.js';
+import { describeIssueForAgent, resolveClosure } from './issueInfo.js';
+import { PERIOD_NAMES, buildActivityReport, reportAccessError, resolvePeriod, type PeriodName } from './activity.js';
 
 interface WorkloadContext {
   githubUsername: string;
@@ -31,6 +34,13 @@ export interface AgentResult {
   requester?: { id: string; name: string };
   /** Priority changes the agent made on existing issues (drives P0 escalation start/stop). */
   priorityChanges?: { issueNumber: number; priority: Priority }[];
+}
+
+/** "Closed by: this bot (navg-taskbot[bot]) on behalf of Komal (✅ reaction…)" for the linked issue, when it is closed. */
+function closureLine(issue: GitHubIssue): string {
+  const c = resolveClosure(issue);
+  if (!c) return '';
+  return `\n- Closed by: ${c.closedBy}${c.onBehalfOf ? ` on behalf of ${c.onBehalfOf}` : ''}${c.via ? ` (${c.via})` : ''}`;
 }
 
 function isValidApiKey(key: string): boolean {
@@ -295,6 +305,23 @@ const AGENT_TOOLS: OpenAI.Chat.Completions.ChatCompletionTool[] = [
   {
     type: 'function',
     function: {
+      name: 'get_activity_report',
+      description:
+        'Team activity numbers for a period, computed from GitHub and the audit log: issues created/closed, how many THE BOT closed and on whose behalf, how many people closed directly on GitHub, breakdowns per assignee/requester/priority, average time to close, P0 escalations, still open. Optionally for one person. DevOps team only. Use for ANY "how many / who closed / breakdown / this week / last month" question.',
+      parameters: {
+        type: 'object',
+        properties: {
+          period: { type: 'string', enum: PERIOD_NAMES, description: 'Default this_week. Use custom with from/to for specific dates.' },
+          from: { type: 'string', description: 'YYYY-MM-DD, only for period=custom (resolve from TODAY).' },
+          to: { type: 'string', description: 'YYYY-MM-DD, only for period=custom; defaults to from.' },
+          person: { type: 'string', description: 'Optional: a teammate (GitHub username, Slack ID or first name) to break the numbers down for.' },
+        },
+      },
+    },
+  },
+  {
+    type: 'function',
+    function: {
       name: 'set_issue_eta',
       description: 'Record WHEN an existing issue is expected to be finished (its ETA), e.g. when a teammate says "#1 will take till Friday". Reminders about the issue stay quiet until that day has passed. Only DevOps team members may do this.',
       parameters: {
@@ -368,7 +395,7 @@ export async function runDevOpsAgent(params: {
     : '- (No open issues)';
 
   const linkedIssueContext = linkedIssue
-    ? `\nLINKED GITHUB ISSUE FOR THIS THREAD:\n- Issue #${linkedIssue.number}: "${linkedIssue.title}"\n- State: ${linkedIssue.state}\n- Labels: ${linkedIssue.labels.join(', ') || 'none'}\n- Assignees: ${linkedIssue.assignees.join(', ') || 'unassigned'}\n- URL: ${linkedIssue.url}`
+    ? `\nLINKED GITHUB ISSUE FOR THIS THREAD:\n- Issue #${linkedIssue.number}: "${linkedIssue.title}"\n- State: ${linkedIssue.state}\n- Labels: ${linkedIssue.labels.join(', ') || 'none'}\n- Assignees: ${linkedIssue.assignees.join(', ') || 'unassigned'}\n- URL: ${linkedIssue.url}${closureLine(linkedIssue)}`
     : '\nNo GitHub issue is currently linked to this thread.';
 
   const systemPrompt = `You are DevOps Taskbot in a Slack channel for a small 2-3 person DevOps team.
@@ -383,6 +410,7 @@ ${openIssuesSummary}
 CURRENT CONTEXT:
 - TODAY: ${new Date().toLocaleDateString('en-GB', { timeZone: config.bot.timezone, weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })} (${new Date().toLocaleDateString('en-CA', { timeZone: config.bot.timezone })}, ${config.bot.timezone})
 - THREAD PARTICIPANTS (Slack ID — name): ${isInsideThread ? (threadParticipants(threadHistory).map(p => `${p.id} — ${p.name}`).join('; ') || '(none)') : '(not in a thread)'}
+- YOUR IDENTITY: you are ${getBotIdentity().name}. ${getBotIdentity().githubLogin ? `On GitHub you act as "${getBotIdentity().githubLogin}" — that account IS you (the Slack bot and the GitHub bot are one).` : 'On GitHub you act through the bot\'s account.'} Anything done by that account was done by YOU on behalf of a person in Slack; get_issue_details returns \`createdBy\`, \`closure\` and \`history\` saying who asked you.
 - Message location: ${isInsideThread ? 'INSIDE AN EXISTING SLACK THREAD' : 'NEW ROOT CHANNEL MESSAGE'}
 - Bot explicitly tagged (@bot): ${event.isBotMentioned ? 'YES' : 'NO (a team member was tagged instead)'}
 - Sender: ${event.userName} (${event.userId})${linkedIssueContext}
@@ -402,6 +430,8 @@ BEHAVIOR RULES:
    - If asked to change an existing issue's priority/urgency or effort/estimate (e.g. "make this P0", "this is low priority", "bump to high effort"), call \`update_issue_priority_or_effort\`. Only DevOps team members may do this; if the tool refuses, explain that politely. Urgent=P0, High=P1, Medium=P2, Low=P3. Raising to P0 (Urgent) automatically starts escalation, so don't promise anything beyond that.
    - If asked to log/note findings on an issue, call \`add_issue_comment\`.
    - If a DevOps teammate says an issue will take until/for some date ("#1 will take till Friday", "ETA Monday"), convert it to YYYY-MM-DD using TODAY and call \`set_issue_eta\` — this silences reminders until then. Only team members may do this.
+   - If asked who created, closed or changed an issue, or on whose behalf, call \`get_issue_details\` and answer from \`createdBy\`, \`closure\` and \`history\`. If \`closure.byThisBot\` is true, say "I closed it" and name \`closure.onBehalfOf\` and how (\`closure.via\`); never answer "I don't know on whose behalf" without checking those fields first.
+   - For counts and breakdowns ("how many issues did the bot close this week?", "who closed what last week?", "what did Komal do this month?", "how many urgent ones?"), call \`get_activity_report\` (period defaults to this_week) and answer ONLY from its numbers — never count or estimate yourself. It is for the DevOps team only. Present the numbers as team activity, not as a ranking of people.
 
 3. **FYIs or non-tasks**:
    - If \`isBotMentioned\` is YES and the message is just an FYI or casual greeting, reply briefly and politely without creating a GitHub issue.
@@ -552,7 +582,7 @@ BEHAVIOR RULES:
           case 'get_issue_details': {
             const num = Number(args.issue_number);
             const issue = await github.getIssueByNumber(num);
-            toolOutput = issue ? JSON.stringify(issue) : JSON.stringify({ error: `Issue #${num} not found.` });
+            toolOutput = issue ? JSON.stringify(describeIssueForAgent(issue)) : JSON.stringify({ error: `Issue #${num} not found.` });
             break;
           }
           case 'update_issue_status': {
@@ -609,6 +639,24 @@ BEHAVIOR RULES:
               if (priority) priorityChanges.push({ issueNumber: num, priority });
               toolOutput = JSON.stringify({ updated: true, number: updated.number, labels: updated.labels, url: updated.url });
             }
+            break;
+          }
+          case 'get_activity_report': {
+            const denied = reportAccessError(event.userId);
+            if (denied) {
+              toolOutput = JSON.stringify({ error: `${denied} Tell the user this politely.` });
+              break;
+            }
+            const periodName = (PERIOD_NAMES.includes(args.period) ? args.period : 'this_week') as PeriodName;
+            let period;
+            try {
+              period = resolvePeriod(periodName, { from: args.from ? String(args.from) : undefined, to: args.to ? String(args.to) : undefined });
+            } catch (e) {
+              toolOutput = JSON.stringify({ error: (e as Error).message });
+              break;
+            }
+            const report = await buildActivityReport(github, period, { person: args.person ? String(args.person) : undefined });
+            toolOutput = JSON.stringify(report);
             break;
           }
           case 'set_issue_eta': {

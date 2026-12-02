@@ -109,6 +109,7 @@ export class DevOpsBot {
         actorId: event.userId,
         actorName: event.userName,
         via: event.isBotMentioned ? 'Slack message to @bot' : 'Slack message tagging a DevOps teammate',
+        requestText: stripMentions(event.text).replace(/\s+/g, ' ').slice(0, 300),
       },
       () => this.processMessage(event, adapter)
     );

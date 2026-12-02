@@ -3,6 +3,7 @@ import nodemailer, { type Transporter } from 'nodemailer';
 import { config } from './config.js';
 import * as store from './store.js';
 import type { GitHubIssue, GitHubProvider } from './types.js';
+import { botVsDirect } from './activity.js';
 
 /**
  * Weekly report, sent by EMAIL (nodemailer / SMTP) — not posted to Slack.
@@ -88,6 +89,7 @@ export async function buildWeeklyReport(
     .map(([topic, s]) => ({ topic: topic.replace(/-/g, ' '), n: s.size }));
 
   const escalations = store.listAuditSince(sinceMs, 'p0.escalated').length;
+  const split = botVsDirect(closed);
 
   // Still open
   const oldestOpen = [...open]
@@ -107,6 +109,7 @@ export async function buildWeeklyReport(
   t.push(`DevOps weekly report`, range, '');
   t.push(`Completed: ${closed.length}   Opened: ${openedThisWeek.length}   Still open: ${open.length}   P0s: ${p0Count}   Escalations: ${escalations}`);
   if (overallAvg !== null) t.push(`Average time to resolve: ${formatDuration(overallAvg)}`);
+  t.push(`Closed through the bot: ${split.viaBot}   Closed directly on GitHub: ${split.direct}${split.unknown ? `   Unknown: ${split.unknown}` : ''}`);
   t.push('', 'Handled by');
   if (people.length === 0) t.push('  (nothing closed this week)');
   for (const [who, e] of people) {
@@ -141,6 +144,7 @@ export async function buildWeeklyReport(
 <h2 style="margin:0">DevOps weekly report</h2>
 <p style="color:#6b7280;margin:4px 0 14px">${esc(range)}</p>
 <table style="border-spacing:8px;width:100%"><tr>${stat('Completed', closed.length)}${stat('Opened', openedThisWeek.length)}${stat('Still open', open.length)}${stat('P0s', p0Count)}${stat('Escalations', escalations)}${stat('Avg resolve', overallAvg !== null ? formatDuration(overallAvg) : '—')}</tr></table>
+<p style="margin:4px 0 0;color:#374151">Closed through the bot: <b>${split.viaBot}</b> · directly on GitHub: <b>${split.direct}</b>${split.unknown ? ` · unknown: <b>${split.unknown}</b>` : ''}</p>
 ${h('Handled by')}${table(['Person', 'Done', 'Avg time'], people.map(([who, e]) => { const a = avg(e.durations); return [esc(who), String(e.done), a !== null ? formatDuration(a) : '—']; }))}
 ${h('Top requesters')}${table(['Requester', 'Requests'], topRequesters.map(r => [esc(r.name), String(r.n)]))}
 ${h('Repeat requests — automation candidates')}${table(['Topic', 'Times'], repeatTopics.map(r => [esc(r.topic), String(r.n)]))}

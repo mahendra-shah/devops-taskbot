@@ -19,7 +19,8 @@
     "check:board": "npm run build:tests && node dist-tests/tests/check-board.js",
     "preview:issue": "npm run build:tests && node dist-tests/tests/preview-issue.js",
     "check:github": "npm run build:tests && node dist-tests/tests/check-github.js",
-    "selftest:github": "npm run build:tests && node dist-tests/tests/selftest-github.js"
+    "selftest:github": "npm run build:tests && node dist-tests/tests/selftest-github.js",
+    "ci": "npm run build && npm test"
   },
   "dependencies": {
     "@octokit/auth-app": "^8.3.1",
